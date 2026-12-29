@@ -1,39 +1,140 @@
-# TrafficMonitor (Rust 原生版)
+# TrafficMonitor（Rust 原生版）
 
-用 Rust 重写的流量监控程序，界面与采集全部由本进程原生实现（Win32 + GDI），不再依赖 Python / PyInstaller / Tk。
+一个面向 Windows 的轻量流量监控工具，使用 Rust + Win32/GDI 原生实现，不依赖 Python、PyInstaller、Tk 或 WinDivert。除网速监控外，还集成了按进程流量统计、历史报表、本地数据接口、Everything 风格的文件搜索和区域截图标注功能。
 
-## 功能
+## 功能概览
 
-- 系统级网卡实时上传/下载速度（排除回环接口）
-- 进程级精确流量：管理员身份运行时通过 ETW 内核事件按 PID 统计
-- 三页主面板：实时监控、每日统计（近 7 天柱状图 + 今日 24 小时分布 + 应用排行）、历史汇总（按日/月/年）
-- 顶部置顶网速悬浮条（双行居中显示、右键菜单；双击不打开主面板，通过托盘图标打开）
-- 系统托盘图标：左键打开主面板，右键打开/暂停/退出；悬停显示今日流量与 CPU/内存
-- 最小化/关闭按钮隐藏到后台托盘，托盘保持运行
-- 开机自启动：通过任务计划程序注册最高权限任务 `TrafficMonitor`（需要管理员身份运行本程序才能开启）
-- 本地 HTTP 接口（127.0.0.1:8765 起自动选空闲端口）：`/api/health`、`/api/realtime`、`/api/daily`、`/api/history`、`/api/pause`、`POST /api/clear`
-- 数据目录与 Python 版一致：`%APPDATA%\TrafficMonitor\data`（`traffic.db` SQLite，兼容旧记录）
+### 1. 实时流量监控
 
-## 环境位置
+- 系统级实时上传/下载速度，通过 `GetIfTable` 按网卡索引差分统计，排除回环接口。
+- 今日下载/上传累计显示在实时监控页和悬浮窗提示中。
+- 进程级精确流量统计（需以管理员身份运行）：使用纯 ETW 内核网络事件按 PID 归属，不安装驱动。
+- 进程列表展示每个应用的下载/上传速度、下载/上传总量和连接数；同名多进程会合并为一条应用数据，并尽量显示中文应用名。
+- 支持主动关闭/开启流量监控。关闭时会先落盘待写入数据，再停止 ETW 会话并停止采样；状态在按钮、托盘菜单和接口间同步。
 
-- Rust 工具链：`D:\install\rust\cargo\bin`、`D:\install\rust\rustup`
-- 链接器 / MinGW gcc：`D:\install\rust\msys64\mingw64\bin`
-- Cargo 依赖包缓存：`D:\install\rust\cargo\registry`
-- 环境变量脚本：`D:\install\rust\env.ps1`、`D:\install\rust\env.bat`
-- Cargo 镜像与构建配置：`D:\install\rust\cargo\config.toml`（清华 / rsproxy 镜像）
+### 2. 每日统计与历史汇总
 
-## 构建
+- **每日统计**：近 7 天流量柱状图、今日 24 小时分布图、近 7 天应用流量排行（上传、下载、合计）。
+- **历史汇总**：历史累计下载/上传总量、记录时间跨度，支持按日、按月、按年查看汇总表格。
+- 系统流量和进程流量每 15 秒批量写入本地 SQLite 数据库，长期保存，仅在手动点击“清空记录”时删除。
+
+### 3. 悬浮窗与系统托盘
+
+- 任务栏旁显示紧凑悬浮窗：
+  - 左侧显示 CPU 占用和内存占用，每 1.5 秒更新一次；
+  - 右侧显示实时上传/下载速度；
+  - 背景色自动采样相邻任务栏像素，适配深色、浅色主题和任务栏颜色。
+- 鼠标悬停悬浮窗显示提示：今日下载、今日上传、合计、截图快捷键提示和暂停状态（不显示 CPU/内存）。
+- 悬浮窗双击会打开主窗口并直接切换到“文件搜索”页签。
+- 悬浮窗和托盘右键菜单支持：打开主面板、关闭/开启流量监控、显示/隐藏悬浮窗、开机自启动开关、退出。
+- 单击托盘图标打开主窗口；悬浮窗被隐藏时，托盘双击会直接进入文件搜索页。
+- 最小化或点击关闭按钮默认隐藏到托盘后台运行；再次启动程序不会多开，而是唤起已有主窗口。
+
+### 4. 开机自启动
+
+- 主窗口操作区和托盘菜单都可以切换“开机自启动”。
+- 开启后通过 Windows 任务计划程序注册名为 `TrafficMonitor` 的登录触发任务，以最高权限运行。
+- 需要通过管理员身份运行本程序后，才能开启开机自启动。
+
+### 5. 全局文件搜索
+
+- 类似 Everything 的全盘文件名搜索，主要针对 NTFS 固定磁盘：
+  - 基于 USN 日志建立基础索引，并持续跟踪新文件、删除和重命名；
+  - 不支持 USN 或权限不足的卷自动回退到目录遍历扫描；
+  - 索引写入数据目录并采用只读内存映射（mmap），运行期增量放在小型内存 overlay 中，降低内存占用。
+- 搜索语法：
+  - 普通关键词：如 `report`，按文件名子串匹配，不区分大小写；
+  - 简化通配符：`*` 匹配任意多个字符，`?` 匹配任意一个字符，匹配完整文件名，如 `*.pdf`、`report*.xlsx`、`file??.txt`；
+  - 高级完整正则：仅在显式使用 `re:表达式` 或 `/表达式/` 时启用，语法错误会在搜索页提示。
+- 搜索不区分大小写，普通关键词按文件名子串匹配；通配符输入中的 `.`、`(`、`[` 等符号按普通文字处理，不需要转义。
+- 搜索结果操作：
+  - 双击结果行打开文件或文件夹；
+  - 右键菜单“打开所在文件夹”和“复制路径”；
+  - 鼠标悬停在文件名或路径上显示完整内容；
+  - 最多返回 500 条结果，支持滚动和拖动滚动条。
+- 搜索页提供“清空”和“关闭搜索/开启搜索”按钮：
+  - 关闭搜索会停止索引线程、释放已加载的索引映射和卷句柄；
+  - 开关状态保存到 `settings.json`，下次启动自动恢复。
+
+### 6. 截图与标注
+
+- 默认全局快捷键 `F1`，可在主窗口右上角“截图快捷键：F1”按钮中修改：
+  - 点击后按下新组合键即可，支持 F1–F24、字母、数字、Tab、Space、PrintScreen、Insert、Delete、Home、End、PageUp、PageDown，并可搭配 Ctrl、Alt、Shift；
+  - 按 `Esc` 取消修改；新快捷键被占用时会提示失败并保留旧快捷键；
+  - 修改结果写入 `settings.json`，下次启动自动恢复。
+- 触发后拖拽框选截图区域。
+- 选区确定后可在选区内拖拽画红框做标记，支持连续画多个红框，`Ctrl+Z` 撤销上一个。
+- 快捷键：
+  - `C`：把当前选区固定到屏幕上（可拖动位置，双击/右键/`Esc` 关闭固定窗口）；
+  - `Ctrl+C`：复制截图到剪贴板；
+  - `Ctrl+S`：保存 PNG 截图；
+  - `Esc` / 鼠标右键：取消截图。
+- 保存位置默认为 `%USERPROFILE%\Pictures\Screenshots`，文件名格式为 `Screenshot_YYYYMMDD_HHMMSS.png`，保存后会提示保存路径；同名文件自动追加序号。
+
+### 7. 本地 HTTP 接口
+
+- 仅监听 `127.0.0.1`，默认从 `8765` 端口开始尝试，最多顺延 20 个端口直到找到空闲端口。
+- 所有 `/api/*` 请求必须携带本机令牌请求头 `X-TM-Token`，令牌保存在数据目录的 `api.token` 文件中，未授权请求返回 `401`。
+- 可用接口：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/realtime` | 当前实时快照（系统速度、进程列表、暂停状态等） |
+| GET | `/api/daily?days=30` | 每日汇总数据，`days` 范围 1–90 |
+| GET | `/api/history?by=day&limit=365` | 历史汇总，`by` 支持 `day` / `month` / `year` |
+| GET | `/api/pause` 或 `/api/toggle_pause` | 切换流量监控关闭/开启状态 |
+| POST | `/api/clear` | 清空历史流量记录 |
+
+### 8. 数据目录与配置
+
+数据统一保存在 `%APPDATA%\TrafficMonitor\data`：
+
+| 文件 | 说明 |
+| --- | --- |
+| `traffic.db` | SQLite 流量数据库（系统采样与应用采样） |
+| `settings.json` | 用户设置：文件搜索开关、截图快捷键 |
+| `api.token` | 本地 HTTP 接口访问令牌 |
+| `agent.port` | 当前 HTTP 接口端口信息 |
+| `rust-agent.log` | 运行日志 |
+| `search-<盘符>.bin` | 文件搜索磁盘索引缓存 |
+
+## 运行模式与权限
+
+| 运行方式 | 能力 |
+| --- | --- |
+| 管理员身份运行 | 精确模式：系统级流量 + ETW 进程级流量、开机自启动、完整文件索引 |
+| 普通权限运行 | 基础模式：系统级流量、悬浮窗、历史统计、截图；进程级流量和开机自启动受限 |
+
+建议右键“以管理员身份运行”，或在任务计划程序中以最高权限启动以使用完整功能。
+
+## 构建与发布
+
+项目目录：`D:\code\aitools`
+
+直接构建：
 
 ```bat
 build.bat
 ```
 
-或手动：
+`build.bat` 会调用 Cargo 发布构建，输出：
+
+- `target\release\TrafficMonitor.exe`
+- `dist\TrafficMonitor.exe`
+- `dist\TrafficMonitor-rust-win64.zip`（用于 GitHub Release 上传的单文件压缩包）
+
+手动构建：
 
 ```powershell
 . D:\install\rust\env.ps1
-cd D:\code\AICode\traffic-monitor-rust
+cd D:\code\aitools
 cargo build --release
 ```
 
-产物：`target\release\TrafficMonitor.exe`，`build.bat` 会同时复制到 `dist\` 并生成 `dist\TrafficMonitor-rust-win64.zip`。
+构建环境（本机）：
+
+- Rust 工具链：`D:\install\rust\cargo\bin`、`D:\install\rust\rustup`
+- 链接器 / MinGW gcc：`D:\install\rust\msys64\mingw64\bin`
+- Cargo 依赖缓存：`D:\install\rust\cargo\registry`
+- Cargo 镜像配置：`D:\install\rust\cargo\config.toml`
