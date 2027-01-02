@@ -661,6 +661,7 @@ pub struct PROCESS_INFORMATION {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *mut NOTIFYICONDATAW) -> BOOL;
+    pub fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
     pub fn IsUserAnAdmin() -> BOOL;
     pub fn ShellExecuteW(
         hwnd: HWND,

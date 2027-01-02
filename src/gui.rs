@@ -49,14 +49,27 @@ const DAILY_TOP_H: i32 = 236;
 const HEAD_H: i32 = 38;
 const ROW_H: i32 = 34;
 const BAR_W: f64 = 139.0;
+const BAR_W_CPU: f64 = 84.0;
+const BAR_W_TRAFFIC: f64 = 84.0;
 const BAR_H: f64 = 38.0;
 
-fn ops_rects(w: i32) -> (RECT, RECT, RECT, RECT) {
+/// 悬浮条显示宽度：CPU/内存与流量各自独立开关，两部分都显示时恢复原来的完整宽度
+fn bar_width(show_cpu: bool, show_traffic: bool) -> i32 {
+    match (show_cpu, show_traffic) {
+        (true, true) => BAR_W as i32,
+        (true, false) => BAR_W_CPU as i32,
+        (false, true) => BAR_W_TRAFFIC as i32,
+        (false, false) => 0,
+    }
+}
+
+fn ops_rects(w: i32) -> (RECT, RECT, RECT, RECT, RECT) {
     let check = r(w - 148, OPS_Y1, w - 24, OPS_Y2);
     let clear = r(w - 148 - 8 - 88, OPS_Y1, w - 148 - 8, OPS_Y2);
     let refresh_btn = r(clear.left - 8 - 72, OPS_Y1, clear.left - 8, OPS_Y2);
     let pause_btn = r(refresh_btn.left - 8 - 96, OPS_Y1, refresh_btn.left - 8, OPS_Y2);
-    (pause_btn, refresh_btn, clear, check)
+    let cpu_btn = r(pause_btn.left - 8 - 108, OPS_Y1, pause_btn.left - 8, OPS_Y2);
+    (pause_btn, cpu_btn, refresh_btn, clear, check)
 }
 
 fn proc_table_rect(w: i32, h: i32) -> RECT {
@@ -383,7 +396,8 @@ struct UiState {
     hover_row: usize,
     hover_col: usize,
     bar_sig: String,
-    bar_enabled: bool,
+    /// 悬浮条是否显示 CPU/内存（与“流量监控”开关相互独立）
+    cpu_mem_on: bool,
     /// 正在等待用户按下新的截图快捷键
     capturing_hotkey: bool,
 }
@@ -765,7 +779,11 @@ impl App {
         if bar.is_null() {
             return;
         }
-        if !self.state.lock().unwrap().bar_enabled {
+        let cpu_on = self.state.lock().unwrap().cpu_mem_on;
+        // 流量监控（暂停统计）与 CPU/内存显示是两个独立开关：
+        // 各自关闭只隐藏对应部分，两部分都关闭时才收起整个悬浮窗
+        let traffic_on = !self.service.collector.is_paused();
+        if !cpu_on && !traffic_on {
             unsafe {
                 ShowWindow(bar, SW_HIDE);
             }
@@ -773,7 +791,7 @@ impl App {
             return;
         }
         let s = dpi_scale();
-        let w = BAR_W as i32;
+        let w = bar_width(cpu_on, traffic_on);
         let h = BAR_H as i32;
         if is_fullscreen() {
             unsafe {
@@ -812,6 +830,8 @@ impl App {
                     h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
                 );
+                // 宽度/布局切换（例如开关 CPU/内存或流量部分）后立即重绘
+                InvalidateRect(bar, std::ptr::null(), 0);
             }
         }
         // 悬浮条移动/切换任务栏后，提示窗也跟着更新位置
@@ -1191,15 +1211,17 @@ impl App {
         };
         let changed = {
             let mut st = self.state.lock().unwrap();
+            let cpu_on = st.cpu_mem_on;
             let sig = if paused {
-                format!("paused|{}|{}", cpu, mem_pct)
+                format!("paused|{}|{}|{}", cpu, mem_pct, cpu_on)
             } else {
                 format!(
-                    "{}|{}|{}|{}",
+                    "{}|{}|{}|{}|{}",
                     fmt_speed_compact(dspeed),
                     fmt_speed_compact(uspeed),
                     cpu,
-                    mem_pct
+                    mem_pct,
+                    cpu_on
                 )
             };
             if st.bar_sig == sig {
@@ -1486,7 +1508,7 @@ impl App {
         }
         // 顶部操作区（文件搜索页不显示这些流量相关按钮）
         if self.state.lock().unwrap().tab != 3 && (OPS_Y1..=OPS_Y2 + 2).contains(&y) {
-            let (pause_btn, refresh_btn, clear, check) = ops_rects(w);
+            let (pause_btn, cpu_btn, refresh_btn, clear, check) = ops_rects(w);
             if x >= check.left && x <= check.right {
                 let want = {
                     let st = self.state.lock().unwrap();
@@ -1527,7 +1549,33 @@ impl App {
                 let paused = self.service.collector.toggle_pause();
                 self.refresh(true);
                 self.set_message(if paused { "流量监控已关闭" } else { "流量监控已开启" }, if paused { C_ORANGE } else { C_BLUE });
-                unsafe { InvalidateRect(main, std::ptr::null(), 1) };
+                // 关闭时立刻收起悬浮条的流量部分（CPU/内存仍显示则保留），开启时立刻恢复
+                self.update_bar(false);
+                unsafe {
+                    let bar = self.bar_hwnd();
+                    if !bar.is_null() && IsWindowVisible(bar) != 0 {
+                        InvalidateRect(bar, std::ptr::null(), 0);
+                    }
+                    InvalidateRect(main, std::ptr::null(), 1);
+                }
+                return;
+            }
+            if x >= cpu_btn.left && x <= cpu_btn.right {
+                let now_on = {
+                    let mut st = self.state.lock().unwrap();
+                    st.cpu_mem_on = !st.cpu_mem_on;
+                    st.cpu_mem_on
+                };
+                self.set_message(if now_on { "CPU/内存显示已开启" } else { "CPU/内存显示已关闭" }, if now_on { C_BLUE } else { C_ORANGE });
+                // 与“关闭流量监控”独立：只影响悬浮条上的 CPU/内存部分
+                self.update_bar(false);
+                unsafe {
+                    let bar = self.bar_hwnd();
+                    if !bar.is_null() && IsWindowVisible(bar) != 0 {
+                        InvalidateRect(bar, std::ptr::null(), 0);
+                    }
+                    InvalidateRect(main, std::ptr::null(), 1);
+                }
                 return;
             }
         }
@@ -1809,14 +1857,7 @@ impl App {
         let msg = lp as u32;
         match msg {
             WM_LBUTTONUP => self.show_main(),
-            WM_LBUTTONDBLCLK => {
-                // 悬浮窗被关闭时，托盘双击默认直接打开文件搜索页
-                if self.state.lock().unwrap().bar_enabled {
-                    self.show_main()
-                } else {
-                    self.show_main_search()
-                }
-            }
+            WM_LBUTTONDBLCLK => self.show_main(),
             WM_RBUTTONUP => self.show_menu(),
             _ => {}
         }
@@ -1825,22 +1866,22 @@ impl App {
     fn show_menu(&self) {
         let hwnd = self.main_hwnd();
         let paused = self.service.collector.is_paused();
-        let bar_on = self.state.lock().unwrap().bar_enabled;
+        let cpu_on = self.state.lock().unwrap().cpu_mem_on;
         unsafe {
             let menu = CreatePopupMenu();
             let open = wide("打开主面板");
             let toggle = wide(if paused { "开启流量监控" } else { "关闭流量监控" });
+            let cpu_txt = wide(if cpu_on { "关闭CPU内存显示" } else { "开启CPU内存显示" });
             let exit_txt = wide("退出");
             let auto_txt = wide("开机自启动");
             let auto_on = autostart::is_enabled();
-            let bar_txt = wide("显示悬浮窗");
             AppendMenuW(menu, MF_STRING, 1001, open.as_ptr());
             AppendMenuW(menu, MF_STRING, 1002, toggle.as_ptr());
             AppendMenuW(
                 menu,
-                MF_STRING | if bar_on { MF_CHECKED } else { 0 },
-                1005,
-                bar_txt.as_ptr(),
+                MF_STRING | if cpu_on { MF_CHECKED } else { 0 },
+                1006,
+                cpu_txt.as_ptr(),
             );
             AppendMenuW(
                 menu,
@@ -1861,25 +1902,30 @@ impl App {
                     let p = self.service.collector.toggle_pause();
                     self.refresh(true);
                     self.set_message(if p { "流量监控已关闭" } else { "流量监控已开启" }, if p { C_ORANGE } else { C_BLUE });
+                    // 只收起/恢复悬浮条上的流量部分，CPU/内存显示按自己的开关决定
+                    self.update_bar(false);
                     InvalidateRect(hwnd, std::ptr::null(), 1);
-                    InvalidateRect(self.bar_hwnd(), std::ptr::null(), 1);
+                    let bar = self.bar_hwnd();
+                    if !bar.is_null() && IsWindowVisible(bar) != 0 {
+                        InvalidateRect(bar, std::ptr::null(), 0);
+                    }
+                }
+                1006 => {
+                    let now_on = {
+                        let mut st = self.state.lock().unwrap();
+                        st.cpu_mem_on = !st.cpu_mem_on;
+                        st.cpu_mem_on
+                    };
+                    self.set_message(if now_on { "CPU/内存显示已开启" } else { "CPU/内存显示已关闭" }, if now_on { C_BLUE } else { C_ORANGE });
+                    // 只收起/恢复悬浮条上的 CPU/内存部分，与流量监控开关互不影响
+                    self.update_bar(false);
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                    let bar = self.bar_hwnd();
+                    if !bar.is_null() && IsWindowVisible(bar) != 0 {
+                        InvalidateRect(bar, std::ptr::null(), 0);
+                    }
                 }
                 1003 => self.exit(),
-                1005 => {
-                    let want = !bar_on;
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        st.bar_enabled = want;
-                    }
-                    let bar = self.bar_hwnd();
-                    if want {
-                        self.update_bar(false);
-                        InvalidateRect(bar, std::ptr::null(), 1);
-                    } else {
-                        self.hide_tip();
-                        ShowWindow(bar, SW_HIDE);
-                    }
-                }
                 1004 => {
                     let want = !auto_on;
                     match autostart::set_enabled(want) {
@@ -1992,7 +2038,7 @@ impl App {
             let status = if !st.message.is_empty() && Instant::now() < st.message_until {
                 st.message.clone()
             } else if paused {
-                "已关闭 · 流量监控已停止（点击“开启流量监控”继续统计）".to_string()
+                "流量监控已关闭（不再统计流量）".to_string()
             } else {
                 let up = st.snapshot.as_ref().map(|s| s.uptime).unwrap_or(0);
                 let hh = up / 3600;
@@ -2007,10 +2053,11 @@ impl App {
             } else {
                 C_SUB
             };
-            let (pause_btn, refresh_btn, clear, check) = ops_rects(w);
-            txt(hdc, f.f13, &status, r(24, OPS_Y1, pause_btn.left - 10, OPS_Y2), status_color, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let (pause_btn, cpu_btn, refresh_btn, clear, check) = ops_rects(w);
+            txt(hdc, f.f13, &status, r(24, OPS_Y1, cpu_btn.left - 10, OPS_Y2), status_color, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             draw_button(hdc, f, pause_btn, if paused { "开启流量监控" } else { "关闭流量监控" }, true);
+            draw_button(hdc, f, cpu_btn, if st.cpu_mem_on { "关闭CPU内存" } else { "开启CPU内存" }, false);
             draw_button(hdc, f, refresh_btn, "刷新", false);
             draw_button(hdc, f, clear, "清空记录", false);
             // 复选框
@@ -2491,14 +2538,16 @@ impl App {
                 (st.bar_x, st.bar_y, st.bar_w, st.bar_h)
             };
             let sample = sample_taskbar_bg(bx, by, bw, bh);
-            let (bg, border, sub, down_c, up_c, divider, dim) = bar_palette(sample);
+            let (bg, border, sub, down_c, up_c, divider, _dim) = bar_palette(sample);
             fill_rect(memdc, r(0, 0, w, h), bg);
             let f = fonts();
             let (uspeed, dspeed, paused) = self.service.collector.speed_state();
-            let (cpu, mem_pct) = {
+            let (cpu, mem_pct, cpu_on) = {
                 let st = self.state.lock().unwrap();
-                (st.cpu.cpu, st.mem_pct)
+                (st.cpu.cpu, st.mem_pct, st.cpu_mem_on)
             };
+            let show_cpu = cpu_on;
+            let show_traffic = !paused;
             let radius = ((12.0 * dpi_scale()).round() as i32).min(h / 2);
             let p = CreatePen(PS_SOLID, 1, border);
             let b = CreateSolidBrush(bg);
@@ -2510,40 +2559,38 @@ impl App {
             DeleteObject(p);
             DeleteObject(b);
             let half = h / 2;
-            txt(
-                memdc,
-                f.f12,
-                &format!("CPU {}%", cpu),
-                r(6, 0, 68, half),
-                sub,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            txt(
-                memdc,
-                f.f12,
-                &format!("内存 {}%", mem_pct),
-                r(6, half, 68, h - 1),
-                sub,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            fill_rect(memdc, r(70, 8, 71, h - 8), divider);
-            if paused {
+            if show_cpu {
+                // 只显示 CPU/内存时占满整条，和流量同时显示时让出右侧位置给分隔线与网速
+                let cpu_right = if show_traffic { 68 } else { w - 4 };
                 txt(
                     memdc,
                     f.f12,
-                    "已关闭",
-                    r(72, 0, w - 3, h - 1),
-                    dim,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    &format!("CPU {}%", cpu),
+                    r(6, 0, cpu_right, half),
+                    sub,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
-            } else {
+                txt(
+                    memdc,
+                    f.f12,
+                    &format!("内存 {}%", mem_pct),
+                    r(6, half, cpu_right, h - 1),
+                    sub,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            if show_cpu && show_traffic {
+                fill_rect(memdc, r(70, 8, 71, h - 8), divider);
+            }
+            if show_traffic {
+                let tx = if show_cpu { 72 } else { 6 };
                 let down_txt = format!("↓{}", fmt_speed_compact(dspeed).replace(' ', ""));
                 let up_txt = format!("↑{}", fmt_speed_compact(uspeed).replace(' ', ""));
                 txt(
                     memdc,
                     f.f12,
                     &down_txt,
-                    r(72, 1, w - 3, half),
+                    r(tx, 1, w - 4, half),
                     down_c,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -2551,7 +2598,7 @@ impl App {
                     memdc,
                     f.f12,
                     &up_txt,
-                    r(72, half, w - 3, h - 1),
+                    r(tx, half, w - 4, h - 1),
                     up_c,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -2704,6 +2751,39 @@ fn get_class_name(hwnd: HWND) -> String {
     }
 }
 
+/// 窗口矩形是否铺满所在显示器的完整区域（含任务栏区域）
+fn covers_monitor(hwnd: HWND) -> bool {
+    unsafe {
+        let mut rect = r(0, 0, 0, 0);
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_null() {
+            return false;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut info) == 0 {
+            return false;
+        }
+        let m = info.rcMonitor;
+        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+    }
+}
+
+/// 询问系统当前是否处于全屏应用状态。
+/// QUNS_BUSY(2)=有全屏应用在跑；QUNS_RUNNING_D3D_FULL_SCREEN(3)=独占全屏；
+/// QUNS_APP(7)=沉浸式全屏应用。浏览器/Electron 客户端（哔哩哔哩、抖音等）全屏播放视频时
+/// 会通过 ITaskbarList2::MarkFullscreenWindow 登记，系统会返回 QUNS_BUSY。
+fn shell_fullscreen_state() -> bool {
+    unsafe {
+        let mut q: i32 = 1; // QUNS_NOT_PRESENT
+        let hr = SHQueryUserNotificationState(&mut q);
+        hr >= 0 && matches!(q, 2 | 3 | 7)
+    }
+}
+
 fn is_fullscreen() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -2718,25 +2798,20 @@ fn is_fullscreen() -> bool {
         ) {
             return false;
         }
-        // 普通最大化窗口的矩形也会覆盖整个显示器，但它不是全屏程序，不能据此隐藏悬浮条
+        if !covers_monitor(fg) {
+            return false;
+        }
+        // 系统级全屏状态优先：Chromium/Electron 全屏播放视频时窗口可能仍带着最大化样式
+        // （IsZoomed 为真），只靠窗口矩形和 IsZoomed 会漏判，导致悬浮条压在全屏画面上。
+        if shell_fullscreen_state() {
+            return true;
+        }
+        // 普通最大化窗口的矩形也会覆盖整个显示器（尤其是任务栏自动隐藏时），
+        // 它不是全屏程序，不能据此隐藏悬浮条
         if IsZoomed(fg) != 0 {
             return false;
         }
-        let mut rect = r(0, 0, 0, 0);
-        if GetWindowRect(fg, &mut rect) == 0 {
-            return false;
-        }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        if mon.is_null() {
-            return false;
-        }
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut info) == 0 {
-            return false;
-        }
-        let m = info.rcMonitor;
-        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+        true
     }
 }
 
@@ -2762,6 +2837,7 @@ fn taskbar_above(bar: HWND) -> bool {
 
 /// 高频轻量置顶守护：点击托盘隐藏图标区时任务栏会抢到悬浮条上方，
 /// 这里约每 10ms 检查一次 z 序，仅在被盖住时才重新置顶，避免肉眼可见的闪回延迟。
+/// 同时负责全屏画面（全屏看视频、玩游戏）时立即收起悬浮条，绝不再把它置顶到全屏窗口之上。
 fn start_zorder_guard(app: Arc<App>) {
     std::thread::spawn(move || {
         while !app.exiting.load(Ordering::Relaxed) {
@@ -2771,6 +2847,14 @@ fn start_zorder_guard(app: Arc<App>) {
             }
             let bar = app.bar_hwnd();
             if bar.is_null() {
+                continue;
+            }
+            if is_fullscreen() {
+                // 交给 update_bar 隐藏悬浮条与悬停提示（它内部会重置 hover 状态）
+                let tip_shown = app.state.lock().unwrap().tip_visible;
+                if unsafe { IsWindowVisible(bar) } != 0 || tip_shown {
+                    app.update_bar(false);
+                }
                 continue;
             }
             unsafe {
@@ -3198,7 +3282,7 @@ pub fn run(service: Arc<Service>, port: u16) {
             hover_row: usize::MAX,
             hover_col: usize::MAX,
             bar_sig: String::new(),
-            bar_enabled: true,
+            cpu_mem_on: true,
             capturing_hotkey: false,
         }),
         service,
